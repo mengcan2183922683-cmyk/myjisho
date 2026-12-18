@@ -6,6 +6,16 @@
   <meta name="description" content="自定义中日互译辞典：可自由增删改的卡片式双语辞典工具，支持分类、方向筛选、全局模糊搜索、字号调节，数据保存在浏览器本地。" />
   <title>自定义中日互译辞典</title>
 
+  <!-- PWA：主屏幕安装 / 图标 / 主题色 -->
+  <meta name="theme-color" content="#952D23" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="中日辞典" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+  <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
+
   <!-- 首屏预置字号，避免样式闪烁（在 Tailwind 加载前执行） -->
   <script>
     (function () {
