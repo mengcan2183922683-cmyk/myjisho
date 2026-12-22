@@ -1562,6 +1562,10 @@
       let toastTimer = null;
       let dragCardId = null;
 
+      // 注音 / 音调编辑面板状态（打开时保存字段与词块；严格模式下必须先声明）
+      let rubyEditorState = null;
+      let pitchEditorState = null;
+
       // 字号状态
       let fontScale = 1;
       let expandMode = 'center'; // center = 当前页面居中展开；standalone = 独立界面展开
@@ -2142,6 +2146,16 @@
       const PITCH_COUNT_MAX = 99;
       let pitchCount = PITCH_COUNT_MIN;
 
+      /** 该字符是否为日语汉字（含中日共用 CJK 汉字与日文特有汉字） */
+      function isRubyKanjiChar(ch) {
+        return /[\u4e00-\u9fff\u3400-\u4dbf々〆ヵヶ]/.test(ch);
+      }
+
+      /** 片假名转平假名（读音统一以平假名显示） */
+      function katakanaToHiragana(text) {
+        return String(text ?? '').replace(/[\u30a1-\u30f6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+      }
+
       /** 音调数字 → 符号：0 为 ⓪，1–9 为 ①–⑨，10–20 为 ⑩–⑳，21–35 为 ㉑–㉟，36–50 为 ㊱–㊿，之后用数字 */
       function pitchSymbolAt(num) {
         const n = Number(num);
@@ -2277,47 +2291,144 @@
       /* ============================================================
        * 4.5 日语自动注音 / 音调编辑（kuromoji 懒加载）
        * ============================================================ */
-      const KUROMOJI_SCRIPT_URL = 'https://unpkg.com/kuromoji@0.1.2/build/kuromoji.js';
-      const KUROMOJI_DICT_URL = 'https://unpkg.com/kuromoji@0.1.2/dict/';
+      // 分词库与词典优先使用同目录下的本地副本（随页面一起部署，离线可用），
+      // 本地不存在时再回退 CDN。注意 kuromoji 内部用 Node 版 path.join 拼接词典路径，
+      // 会把 "https://host/" 压成 "https:/host/"；在 https 页面里这会变成相对路径而 404，
+      // 导致注音面板一直停在「正在识别读音…」。因此：
+      // - 本地源用相对路径（path.join 后仍是 "kuromoji/dict/xxx"，解析正常）；
+      // - 远程源在构建期间用 XHR.open 补丁把被压坏的 "https:/" 还原成 "https://"。
+      const KUROMOJI_IS_FILE = location.protocol === 'file:';
+      const KUROMOJI_SOURCES = [
+        { script: 'kuromoji/kuromoji.js', dict: 'kuromoji/dict/', local: true },
+        { script: 'https://unpkg.com/kuromoji@0.1.2/build/kuromoji.js', dict: 'https://unpkg.com/kuromoji@0.1.2/dict/', cdn: true },
+        { script: 'https://cdn.jsdelivr.net/npm/kuromoji@0.1.2/build/kuromoji.js', dict: 'https://cdn.jsdelivr.net/npm/kuromoji@0.1.2/dict/', cdn: true },
+      ];
+      const KUROMOJI_SCRIPT_TIMEOUT_MS = 8000;
+      const KUROMOJI_DICT_TIMEOUT_MS = 12000;
+      const KUROMOJI_PROBE_TIMEOUT_MS = 3500;
       let kuromojiTokenizerPromise = null;
-      let rubyEditorState = null;
-      let pitchEditorState = null;
 
-      /** 该字符是否为日语汉字（含中日共用 CJK 汉字与日文特有汉字） */
-      function isRubyKanjiChar(ch) {
-        return /[\u4e00-\u9fff\u3400-\u4dbf々〆ヵヶ]/.test(ch);
+      /** 把 dicPath 换算成浏览器可直接访问的绝对地址（用于可用性探测） */
+      function resolveKuromojiDictUrl(dictPath) {
+        return new URL(String(dictPath || ''), document.baseURI).href;
       }
 
-      /** 片假名转平假名（读音统一以平假名显示） */
-      function katakanaToHiragana(text) {
-        return String(text ?? '').replace(/[\u30a1-\u30f6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+      /** 探测词典文件是否可访问；404 或超时时直接跳过该源，避免 kuromoji 在 XHR 失败时一直等待 */
+      async function probeKuromojiDict(dictPath) {
+        if (KUROMOJI_IS_FILE || typeof fetch !== 'function') return true;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), KUROMOJI_PROBE_TIMEOUT_MS) : null;
+        try {
+          const response = await fetch(resolveKuromojiDictUrl(dictPath) + 'base.dat.gz', {
+            method: 'HEAD',
+            cache: 'no-store',
+            signal: controller ? controller.signal : undefined,
+          });
+          return !!(response && (response.ok || response.status === 405 || response.type === 'opaque'));
+        } catch (err) {
+          return false;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       }
 
-      /** 懒加载 kuromoji 分词器（浏览器版会从 CDN 下载词典，只加载一次） */
-      function loadKuromojiTokenizer() {
-        if (kuromojiTokenizerPromise) return kuromojiTokenizerPromise;
-        const promise = new Promise((resolve, reject) => {
-          const build = () => {
-            try {
-              window.kuromoji.builder({ dicPath: KUROMOJI_DICT_URL }).build((err, tokenizer) => {
-                if (err) reject(err);
-                else resolve(tokenizer);
-              });
-            } catch (err) {
+      /** 加载外部脚本（带超时与失败清理，避免网络挂起时一直等待） */
+      function loadKuromojiScript(url) {
+        return new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          let settled = false;
+          let timer = null;
+          const finish = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            script.onload = null;
+            script.onerror = null;
+            if (err) {
+              script.remove();
               reject(err);
+            } else {
+              resolve();
             }
           };
-          if (window.kuromoji) {
-            build();
-            return;
-          }
-          const script = document.createElement('script');
-          script.src = KUROMOJI_SCRIPT_URL;
+          timer = setTimeout(() => finish(new Error('分词库加载超时')), KUROMOJI_SCRIPT_TIMEOUT_MS);
+          script.src = url;
           script.async = true;
-          script.onload = build;
-          script.onerror = () => reject(new Error('无法加载日语分词库'));
+          script.onload = () => finish(null);
+          script.onerror = () => finish(new Error('无法加载日语分词库'));
           document.head.appendChild(script);
         });
+      }
+
+      /** 用指定词典路径构建分词器（带超时；构建期间修正 kuromoji path.join 压坏的 URL） */
+      function buildKuromojiTokenizer(dictPath) {
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error('词典加载超时'));
+          }, KUROMOJI_DICT_TIMEOUT_MS);
+
+          // kuromoji 用 Node 版 path.join 拼词典 URL，https://host 会变成 https:/host；
+          // 在 https 页面里 "https:/host/..." 会被当成同源相对路径而 404。
+          const originalOpen = XMLHttpRequest && XMLHttpRequest.prototype ? XMLHttpRequest.prototype.open : null;
+          let patched = false;
+          if (typeof originalOpen === 'function') {
+            XMLHttpRequest.prototype.open = function openWithFixedUrl(method, url) {
+              let fixed = url;
+              if (typeof fixed === 'string') {
+                fixed = fixed.replace(/^(https?:)\/(?!\/)/i, '$1//');
+              }
+              const args = Array.prototype.slice.call(arguments);
+              args[1] = fixed;
+              return originalOpen.apply(this, args);
+            };
+            patched = true;
+          }
+          const restore = () => {
+            if (patched && XMLHttpRequest && XMLHttpRequest.prototype) {
+              XMLHttpRequest.prototype.open = originalOpen;
+            }
+          };
+          const done = (err, tokenizer) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            restore();
+            if (err) reject(err);
+            else if (!tokenizer) reject(new Error('词典加载失败'));
+            else resolve(tokenizer);
+          };
+          try {
+            window.kuromoji.builder({ dicPath: dictPath }).build(done);
+          } catch (err) {
+            done(err);
+          }
+        });
+      }
+
+      /** 懒加载 kuromoji 分词器（本地副本优先，失败后依次回退 CDN，只成功构建一次） */
+      function loadKuromojiTokenizer() {
+        if (kuromojiTokenizerPromise) return kuromojiTokenizerPromise;
+        const promise = (async () => {
+          let lastError = null;
+          for (const source of KUROMOJI_SOURCES) {
+            try {
+              if (source.local && KUROMOJI_IS_FILE) continue;
+              if (!(await probeKuromojiDict(source.dict))) {
+                throw new Error('词典文件不可用');
+              }
+              if (!window.kuromoji) {
+                await loadKuromojiScript(new URL(source.script, document.baseURI).href);
+              }
+              return await buildKuromojiTokenizer(source.dict);
+            } catch (err) {
+              lastError = err;
+            }
+          }
+          throw lastError || new Error('无法加载日语分词库');
+        })();
         kuromojiTokenizerPromise = promise;
         promise.catch(() => {
           kuromojiTokenizerPromise = null;
